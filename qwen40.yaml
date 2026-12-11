@@ -1,98 +1,170 @@
-# qwen40 - Qwen4-35B-A3B across a Tesla P40 (24 GiB, sm_61) + RTX 3060 Ti (8 GiB, sm_86)
+# qwen40 - Qwen4-35B-A3B at a 262144 context across two mismatched GPUs
+#   Tesla P40     24 GiB, Pascal sm_61, ~347 GB/s   -> llama.cpp CUDA1
+#   RTX 3060 Ti    8 GiB, Ampere sm_86, ~448 GB/s   -> llama.cpp CUDA0
 #
-# 256K context. Supersedes qwen38.yaml on the same port.
+# Supersedes qwen38.yaml on the same port. Runs on the OFFICIAL upstream image -
+# no patched build is required.
 #
-# All figures below were measured on this hardware against a 1.27 MB corpus of
-# real C++ source, with prefill paid once and 256 tokens generated against a
-# verified reused cache.
+# Every number in this file was measured on this hardware. The measurement
+# protocol was: prefill = uncached 131264-token prompt of real C++ source;
+# decode@N = 256 tokens generated against a verified reused cache. The noise
+# floor was measured at +/-0.2% (empty context) and +/-0.02% (at depth) with
+# speculation OFF, but roughly +/-10% with speculation ON because draft
+# acceptance varies run to run. Single-sample figures below are from the former.
 #
-# ---------------------------------------------------------------------------
-# 1. Device order is INVERTED relative to nvidia-smi
-# ---------------------------------------------------------------------------
-# llama.cpp sees  CUDA0 = RTX 3060 Ti (7850 MiB usable)
-#                 CUDA1 = Tesla P40    (22905 MiB usable)
-# nvidia-smi sees GPU 0 = Tesla P40, GPU 1 = RTX 3060 Ti.
-# So --tensor-split and --override-tensor are in llama.cpp order, while any
-# nvidia-smi or DCGM telemetry is in the opposite order. Address devices by UUID
-# when it matters. Usable VRAM totals 30.03 GiB, not the nameplate 32.
+# Headline result versus a stock proportional split, at ~131K populated tokens:
+#   prefill 312.97 -> 581.38 tok/s      decode 13.83 -> 38.55 tok/s
+# and the context goes from 32768 to 262144.
 #
-# Verify the placement took effect by uncommenting the `-lv 5` lines at the end
-# of `command:`, restarting, then:
-#   docker logs qwen40 2>&1 | grep 'common_param:   - CUDA'
-#   docker logs qwen40 2>&1 | grep -E 'llama_kv_cache: layer +[0-9]+: dev'
-# Expect layers 3,7,11,15,19,23,27,31 = CUDA0 and 35,39 = CUDA1.
+# ===========================================================================
+# THE ONE THING THAT WILL CATCH YOU OUT
+# ===========================================================================
+# llama.cpp enumerates CUDA devices in the REVERSE order to nvidia-smi here:
+#   llama.cpp CUDA0 = RTX 3060 Ti (7850 MiB usable)
+#   llama.cpp CUDA1 = Tesla P40   (22905 MiB usable)
+#   nvidia-smi GPU 0 = Tesla P40,  GPU 1 = RTX 3060 Ti
+# So --tensor-split and --override-tensor below are in llama.cpp's order, while
+# nvidia-smi / DCGM telemetry is in the opposite one. Usable VRAM totals
+# 30.03 GiB, not the nameplate 32. Verify with the server's own startup line
+# rather than guessing - see "VERIFYING" at the bottom.
 #
-# ---------------------------------------------------------------------------
-# 2. Why --tensor-split 3,1 plus the expert overrides
-# ---------------------------------------------------------------------------
-# This model has 40 layers, of which only ten do full attention (indices
-# 3,7,11,...,39 - every fourth); the other 30 are recurrent/state-space and
-# contribute no context-proportional memory at all.
+# Also: this host has NO GPU peer-to-peer (nvidia-smi topo -p2p r returns NS
+# both directions) on PCIe 3.0 x16, so every cross-device hop is staged through
+# system RAM. That makes the NUMBER of device transitions matter, not just bytes.
 #
-# Sparse flash attention requires sm_75 or newer. The P40 is sm_61, so its
-# attention layers silently fall back to DENSE attention over the whole
-# context, which is what makes long context expensive. Attention executes
-# where the layer is OWNED, and ownership is a contiguous prefix, so getting
-# attention layers onto the RTX means giving it many layers - which only fits
-# if their MoE experts go elsewhere. Each layer carries ~476 MiB of experts.
+# ===========================================================================
+# WHY EACH SETTING - including what was tried and rejected
+# ===========================================================================
 #
-# Overrides are FIRST-MATCH-WINS in command-line order, so the narrow blk.[0-1]
-# rule carves an exception out of the general rule after it. Keeping two layers'
-# experts on the RTX moves ~520 MiB per layer off the P40 and removes two
-# host-staged round trips per token (there is no GPU P2P on this host, so every
-# cross-device hop goes via system RAM over PCIe 3.0 x16).
-#
-# Net effect: 8 of 10 full-attention layers on the sparse path, against 2 of 10
-# with a stock proportional split. Measured at 121,717 cached tokens:
-#   stock split       prefill 312.97 tok/s   decode 13.83 tok/s
-#   this placement    prefill 734.95 tok/s   decode 25.87 tok/s
-# Retention of short-context decode at depth rises from 0.46x to 0.70x.
-#
-# ---------------------------------------------------------------------------
-# 3. MTP is the single biggest win for coding
-# ---------------------------------------------------------------------------
-# Draft acceptance on real C++ measured 68-82%, and the benefit GROWS with
-# depth because each accepted draft token amortises an increasingly expensive
-# attention step:
-#                     MTP off     MTP on      delta
-#   decode @empty     32.17       35.30       +10%
-#   decode @131K      24.25       38.70       +60%
-#   decode @227K      17.42       32.81       +88%
-#   prefill @131K     682.29      579.27      -15%
-# The prefill cost is paid once per prefix (the prompt cache and context
-# checkpoints are on by default); the decode gain is paid on every response.
-#
-# MTP needs ~2.1 GiB on the P40 at this context. Without the blk.[0-1] expert
-# carve-out above it leaves only 206 MiB free there; with it the split is a
-# balanced 1262 / 1250 MiB.
-#
-# ---------------------------------------------------------------------------
-# 4. Other settings
-# ---------------------------------------------------------------------------
-# --ubatch-size 512: larger microbatch is strictly better for long prefill
-#   (234 -> 313 -> 376 tok/s for 32/128/512 at the stock split) and costs only
-#   compute-buffer VRAM. It cannot help decode, which is single-token.
-#
-# --cache-type q8_0 rather than q4_0: retrieval accuracy over throughput.
-#   q4_0 would free ~1.6 GiB and allow 524288, at ~13% of decode at depth.
-#
-# Model pinned by LOCAL PATH, not --hf-repo: --hf-repo resolves to whatever
-#   revision upstream currently serves, so a restart can silently re-download a
-#   different file and invalidate every benchmark. Populate the cache with:
+# -m (local path, NOT --hf-repo)
+#   --hf-repo resolves to whatever revision upstream currently serves. Mid-way
+#   through this work the unsloth repo published a new revision, and a restart
+#   silently began re-downloading a DIFFERENT model file, which would have
+#   invalidated every measurement. Pin the path.
+#   Populate the cache with:
 #     F=Qwen4-35B-A3B-Uncensored-AD-IQ4_XS
 #     B=https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF/resolve/main
-#     for n in 00001 00002; do
-#       curl -L -C - -o "$F-$n-of-00002.gguf" "$B/$F-$n-of-00002.gguf"
-#     done
+#     for n in 00001 00002; do curl -L -C - -o "$F-$n-of-00002.gguf" "$B/$F-$n-of-00002.gguf"; done
 #
-# Measured headroom for this exact file: P40 1262 MiB free, RTX 1250 MiB free.
+# model choice: AD-IQ4_XS
+#   Graded against unsloth UD-Q4_K_XL on 16 correctness fixtures plus 3 agent
+#   episodes, identical corpus and seed: content parity on every JSON fixture,
+#   parity on Rust compile+test and on mutation-resistant test generation,
+#   parity on multi-turn and error recovery, 3/3 agent episodes each with zero
+#   invalid tool calls. It WON parallel tool calling 3/3 vs 0/3. And it uses
+#   2235 MiB less GPU memory, which is what makes this context size fit.
+#   CAVEAT: it is less disciplined about structured output - it wraps JSON in
+#   Markdown fences and appends prose far more often. Pin a json_schema
+#   response_format if you parse raw output; with one pinned, both models score
+#   3/3. Its refusal behaviour (the point of an abliterated model) is unmeasured.
 #
-# Context ceilings on this hardware, for reference:
-#   262144  this file
-#   393216  needs MTP off (its f16 draft KV is the blocker)
-#   524288  needs MTP off and q4_0
-#  1048576  loads only with --n-cpu-moe >= 4, which cuts prefill to ~114 tok/s;
-#           not usable interactively
+# --tensor-split 3,1   (inverted relative to VRAM, deliberately)
+#   Only 10 of this model's 40 layers do full attention, at indices 3,7,11...39;
+#   the other 30 are recurrent and contribute NO context-proportional memory.
+#   Sparse flash attention requires sm_75+ (ggml-cuda/fattn.cu:220), so on the
+#   Pascal card those layers silently fall back to DENSE attention over the
+#   whole context. Attention executes where its layer is OWNED, and ownership is
+#   a contiguous prefix, so giving the small modern card the prefix puts 8 of 10
+#   attention layers on the sparse path instead of 2 of 10.
+#   REJECTED: swapping the ratio alone. Each layer carries ~476 MiB of experts,
+#   so 3,1 without the overrides below needs ~15 GiB on a 7.85 GiB card.
+#
+# --override-tensor per_layer_token_embd=CPU
+#   Keeps the ~12 GiB per-layer embedding table in host RAM. It is mmapped, so
+#   it shows up as page cache rather than used memory - do not be surprised that
+#   `free` looks idle while the process shows 148 GiB of address space.
+#
+# --override-tensor 'blk\.[0-1]\...=CUDA0'  then  '\.ffn_..._exps=CUDA1'
+#   ORDER IS LOAD-BEARING. Overrides are first-match-wins
+#   (llama-model-loader.cpp:1391 regex_searches then breaks), so the narrow rule
+#   must come FIRST to carve an exception out of the general rule after it.
+#   The general rule exiles all MoE experts to the big card, which is what makes
+#   --tensor-split 3,1 fit at all. The narrow rule keeps the first 2 layers'
+#   experts local, moving ~520 MiB per layer back off the P40 and removing 2
+#   host-staged round trips per token.
+#   WHY 2: speculation needs ~2.1 GiB on the P40 at this context. Measured free
+#   VRAM (P40 / RTX) by how many layers are kept local:
+#       keep 0 ->  206 / 2306 MiB   <- one fragmentation event from a failure
+#       keep 2 -> 1262 / 1250 MiB   <- balanced, this file
+#       keep 4 -> 2206 /  310 MiB   <- just moves the problem to the other card
+#       keep 8 -> fails to load (8 layers of experts ~4.2 GiB will not fit)
+#   Separately measured with speculation OFF, holding ownership and KV placement
+#   fixed so ONLY the transition count varies: removing 4 round trips is worth
+#   +2.3% decode and +8.9% prefill. Real, but small - transitions matter mostly
+#   for prefill, not decode.
+#
+# --ctx-size 262144
+#   Ceilings measured on this hardware:
+#     262144  this file
+#     393216  only with speculation OFF (its f16 draft KV is the blocker)
+#     524288  only with speculation OFF and q4_0 caches
+#    1048576  only with --n-cpu-moe >= 4, which collapses prefill to ~114 tok/s
+#             with the GPUs at 27%/7% and one CPU core pegged. It serves, but a
+#             256K prompt would take ~38 minutes. Not interactive.
+#
+# --cache-type-k/v q8_0
+#   Retrieval accuracy over throughput. q4_0 would free ~1.6 GiB and allow
+#   524288 but costs ~13% of decode at depth.
+#   VALIDATED: a uniquely named function planted in real C++ source is recalled
+#   with its exact expression at 8K, 34K, 141K and 259421 input tokens - 99% of
+#   this window - through the chat endpoint.
+#
+# --batch-size 2048 --ubatch-size 512
+#   Larger microbatch is strictly better for long prefill and cannot help decode
+#   (which processes one token). Measured prefill by ubatch: 234 / 313 / 376
+#   tok/s at 32 / 128 / 512.
+#   REJECTED 1024: +8.7% prefill but leaves 264 MiB on the P40 - the same
+#   fragmentation exposure rejected above.
+#
+# --spec-type draft-mtp --spec-draft-n-max 2
+#   The single biggest win for coding. Draft acceptance on real C++ measured
+#   68-82%, and the benefit GROWS with depth because each accepted token
+#   amortises an increasingly expensive attention step:
+#                       spec off    spec on     delta
+#     decode @empty     32.17       35.30       +10%
+#     decode @131K      24.25       38.70       +60%
+#     decode @227K      17.42       32.81       +88%
+#     prefill @131K     682.29      579.27      -15%
+#   The prefill cost is paid ONCE per prefix (the prompt cache and context
+#   checkpoints are enabled by default); the decode gain is paid on every token
+#   of every response.
+#   REJECTED depth 3 and 4: acceptance FALLS (68% -> 60%) and empty-context
+#   decode falls monotonically (74.07 -> 69.68 -> 62.97 tok/s).
+#
+# --reasoning-budget 512
+#   Without a budget this model can spend the entire token allowance inside its
+#   reasoning block, leaving message.content empty while reasoning_content is
+#   full - clients see a "successful" call with no text. NOTE this cuts both
+#   ways: clients must still allow enough tokens for reasoning PLUS the answer.
+#   A 96-token cap returned empty content; 512 was fine.
+#
+# ===========================================================================
+# ALSO REJECTED (both needed patched builds and neither earned a place)
+# ===========================================================================
+# --attention-device CUDA0   (custom) - relocates the attention+indexer caches
+#   so all 10 of 10 attention layers run sparse. Verified working: 900/900
+#   flash-attention nodes on the fast card, zero cache copies. Prefill rises to
+#   991 tok/s (+38%) and 943 at 227K (+71%). BUT decode does not improve
+#   measurably, and it LOWERS the ceiling - 524288 stops loading, because all
+#   the attention KV must then fit on the 8 GiB card.
+# --cache-type-idx q4_0      (custom) - quantises the indexer's K-only cache
+#   separately. Frees 410 MiB with retrieval intact to 259K, but changes no
+#   throughput at all.
+#
+# WHERE THE REMAINING PERFORMANCE IS
+#   Depth cost was measured at three contexts and is LINEAR in context
+#   (~1.67e-4 ms per context token, so ~38 ms/token at 227K against ~20 ms of
+#   fixed cost) and nearly INVARIANT to attention placement - converting the
+#   last two attention layers from dense to sparse changed it by only 8-11%.
+#   Node-level diffing between a 65K and a 262K context identified the cause:
+#   ten GET_ROWS nodes, one per attention layer, at 512 bytes per context token
+#   (= indexer_head_size x f32). It is the indexer gathering and scoring EVERY
+#   past token, which happens in every configuration.
+#   So the bottleneck is the indexer, not attention placement, and the remaining
+#   lever is chunked indexer execution - processing the context in slices so
+#   that buffer is bounded by the slice rather than by n_ctx. That would attack
+#   both the depth cost and the compute buffer that sets the context ceiling.
+#   Neither rejected patch above touches it.
 
 services:
   qwen40:
@@ -115,7 +187,6 @@ services:
     environment:
       LLAMA_CACHE: /models
     command:
-      # --- model (pinned local path; see note 4) ---
       - -m
       - /models/atomicchat-qwen4-ad-iq4xs/Qwen4-35B-A3B-Uncensored-AD-IQ4_XS-00001-of-00002.gguf
       - --alias
@@ -123,23 +194,20 @@ services:
       - --jinja
       - --no-mmproj
 
-      # --- heterogeneous placement (notes 1 and 2) ---
       - --n-gpu-layers
       - "999"
       - --split-mode
       - layer
       - --tensor-split
       - "3,1"
-      # keeps the 10.7 GiB per-layer embedding table in host RAM
       - --override-tensor
       - 'per_layer_token_embd=CPU'
-      # ORDER MATTERS: this exception must precede the general rule below
+      # ORDER MATTERS: narrow exception must precede the general rule
       - --override-tensor
       - 'blk\.[0-1]\.ffn_(up|down|gate)_exps=CUDA0'
       - --override-tensor
       - '\.ffn_(up|down|gate)_exps=CUDA1'
 
-      # --- context and KV (note 4) ---
       - --ctx-size
       - "262144"
       - --cache-type-k
@@ -149,7 +217,6 @@ services:
       - --flash-attn
       - auto
 
-      # --- batching (note 4) ---
       - --parallel
       - "1"
       - --batch-size
@@ -157,18 +224,11 @@ services:
       - --ubatch-size
       - "512"
 
-      # --- MTP speculative decoding (note 3) ---
       - --spec-type
       - draft-mtp
       - --spec-draft-n-max
       - "2"
 
-      # --- reasoning / server ---
-      # Without a budget this model can spend the entire max_tokens inside its
-      # reasoning block, leaving message.content empty while
-      # message.reasoning_content is full. Clients then see a "successful" call
-      # with no text. Note that clients must still allow enough tokens for
-      # reasoning PLUS the answer: a 96-token cap yields an empty response.
       - --reasoning-budget
       - "512"
       - --metrics
@@ -177,7 +237,7 @@ services:
       - --port
       - "8089"
 
-      # --- uncomment to verify placement (see note 1); very chatty ---
+      # Uncomment to verify placement (see VERIFYING below). Very chatty.
       # - -lv
       # - "5"
 
@@ -189,3 +249,23 @@ services:
       timeout: 10s
       retries: 3
       start_period: 300s
+
+# ===========================================================================
+# VERIFYING
+# ===========================================================================
+# Expected free VRAM once loaded: P40 1262 MiB, RTX 1250 MiB.
+#   nvidia-smi --query-gpu=index,name,memory.free --format=csv
+#
+# Device order and per-layer KV placement are DEBUG level, so uncomment the
+# `-lv 5` lines above, restart, then:
+#   docker logs qwen40 2>&1 | grep 'common_param:   - CUDA'
+#   docker logs qwen40 2>&1 | grep -E 'llama_kv_cache: layer +[0-9]+: dev'
+# Expect layers 3,7,11,15,19,23,27,31 = CUDA0 and 35,39 = CUDA1. If you instead
+# see 3,7 = CUDA0 and the rest CUDA1, the overrides did not take effect.
+#
+# Confirm speculation is live (it is not always visible in /props):
+#   curl -s localhost:8089/slots | python3 -c 'import json,sys;print(json.load(sys.stdin)[0]["speculative"])'
+#
+# A cache/indexer device mismatch shows up ONLY as copy tensors named
+# CUDA<n>#cache_k_l<N> in GGML_SCHED_DEBUG=2 output - a full cache copy per
+# graph, with no error and no warning. Worth checking after any placement change.
