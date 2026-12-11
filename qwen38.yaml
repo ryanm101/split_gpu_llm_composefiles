@@ -1,0 +1,72 @@
+# qwen38 - Qwen3.8-27B-Uncensored across a Tesla P40 + RTX 3060 Ti
+#
+# The original split-GPU deployment, kept as the control configuration.
+# Proportional layer split (llama.cpp's default when --tensor-split is omitted),
+# 128K context, Q8_0 KV, MTP speculative decoding with 2 draft tokens.
+#
+# Device order note: llama.cpp enumerates CUDA devices in the REVERSE order to
+# nvidia-smi on this host. Confirm with:
+#   docker logs qwen38 2>&1 | grep 'common_param:   - CUDA'
+#
+# Populate the model cache first, or let --hf-repo download on first start
+# (be aware --hf-repo is not pinned: it resolves to whatever revision upstream
+# currently serves, so a restart can silently swap the model file).
+
+services:
+  qwen38:
+    image: ghcr.io/ggml-org/llama.cpp:server-cuda12
+    container_name: qwen38
+    restart: unless-stopped
+    ports:
+      - "8089:8089"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    volumes:
+      - /srv/models/llamacpp/models:/models
+      - ./templates/qwen38-agentic.jinja:/chat-template.jinja:ro
+    environment:
+      LLAMA_CACHE: /models
+    command:
+      - --hf-repo
+      - JonathanColetti/Qwen3.8-27B-Uncensored-GGUF:Q5_K_M
+      - --jinja
+      - --chat-template-file
+      - /chat-template.jinja
+      - --ctx-size
+      - "131072"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - auto
+      - --spec-type
+      - draft-mtp
+      - --spec-draft-n-max
+      - "2"
+      - --parallel
+      - "1"
+      # Reasoning model: without a budget it can spend the entire max_tokens
+      # inside <think>, leaving message.content empty and message.reasoning_content
+      # full -- clients see a "successful" call with no text. Cap the thinking so
+      # llama.cpp injects the end-of-thinking tag and forces an actual answer.
+      - --reasoning-budget
+      - "512"
+      - --metrics
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8089"
+    # The image's built-in HEALTHCHECK curls localhost:8080, but this server
+    # listens on 8089 -- override it so the container isn't permanently unhealthy.
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8089/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 300s
