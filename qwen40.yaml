@@ -125,11 +125,38 @@
 #     decode @131K      24.25       38.70       +60%
 #     decode @227K      17.42       32.81       +88%
 #     prefill @131K     682.29      579.27      -15%
-#   The prefill cost is paid ONCE per prefix (the prompt cache and context
-#   checkpoints are enabled by default); the decode gain is paid on every token
-#   of every response.
+#   The prefill cost is paid ONCE per prefix - PROVIDED the prompt cache
+#   actually retains that prefix. See --cache-ram below: it is the difference
+#   between paying the prefill once and paying it every single turn. The decode
+#   gain is paid on every token of every response.
 #   REJECTED depth 3 and 4: acceptance FALLS (68% -> 60%) and empty-context
 #   decode falls monotonically (74.07 -> 69.68 -> 62.97 tok/s).
+#
+# --cache-ram 32768   (the 8192 default was actively hurting)
+#   Raised after watching a real code-review session against a Rust port. The
+#   engine was performing exactly to spec - decode 35.7-50.4 tok/s, prefill
+#   420-698 tok/s - and yet 17 requests over 20K tokens had a median size of
+#   78809 tokens and a MEDIAN WAIT OF 116 SECONDS, because not one of them
+#   reused the cache:
+#     17 requests >20K tok : 2678 s of prefill for 1,574,106 tokens
+#     17 cache evictions   : exactly one per large request
+#   Each stored entry measured 1419-2469 MiB, so the 8192 MiB default held only
+#   3-5 contexts while the session cycled through more than that. Every large
+#   request evicted the entry it was about to need again. Eviction is FIFO, not
+#   LRU - tools/server/server-slot-sched.cpp:131 pops the oldest INSERTED entry
+#   regardless of how recently it was used - so the only reliable fix is enough
+#   room that nothing needs evicting.
+#   Entries are bigger than the KV alone because state_size_new sums the target
+#   state, the SPECULATION draft state, and up to --ctx-checkpoints checkpoints.
+#   32768 MiB holds roughly 13-23 contexts of this size. The host has 62 GiB
+#   with 49 GiB available and the server resident at 9.8 GiB, so this stays
+#   well clear. If entries still thrash, --ctx-checkpoints 8 shrinks each one.
+#   DO NOT trust a synthetic reuse test here. One measured 98.5% reuse at the
+#   default and was badly misleading: a single monotonically growing prompt
+#   never competes for cache slots, while real agent sessions juggle many
+#   prefixes. Measure with the eviction counter instead:
+#     docker logs qwen40 2>&1 | grep -c "making room for prompt cache entry"
+#   Zero evictions over a working session means the cache is sized correctly.
 #
 # --reasoning-budget 512
 #   Without a budget this model can spend the entire token allowance inside its
@@ -223,6 +250,10 @@ services:
       - "2048"
       - --ubatch-size
       - "512"
+
+      # 8192 default held only 3-5 contexts and evicted on every large request
+      - --cache-ram
+      - "32768"
 
       - --spec-type
       - draft-mtp

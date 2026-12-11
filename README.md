@@ -21,7 +21,7 @@ slot — run one at a time.
 
 ## What `qwen40.yaml` does differently
 
-Three changes, all measured on the hardware rather than assumed. Each file
+Four changes, all measured on the hardware rather than assumed. Each file
 carries the full reasoning inline; the short version:
 
 1. **Inverted split (`--tensor-split 3,1`).** Gives the *small, modern* card the
@@ -34,6 +34,9 @@ carries the full reasoning inline; the short version:
 3. **MTP speculative decoding on.** Draft acceptance on real source code
    measured 68–82%, and the gain *grows* with depth because each accepted token
    amortises an increasingly expensive attention step.
+4. **Prompt cache raised to 32 GiB** (`--cache-ram 32768`). The 8 GiB default
+   held only 3–5 contexts of this size and evicted on *every* large request —
+   see the gotcha below, which was by far the largest single win in the file.
 
 Measured against a proportional split at ~122K populated tokens of real C++:
 
@@ -64,6 +67,25 @@ per-token attention cost.
 - **Reasoning budget is load-bearing.** Without it these models can spend the
   whole token allowance inside the reasoning block and return empty content.
   Clients must also allow enough tokens for reasoning *plus* the answer.
+- **The default prompt cache is far too small for agentic use, and fails
+  silently.** At a 262144 context each stored prompt state measured
+  1419–2469 MiB, because the state includes the speculation draft state and up
+  to `--ctx-checkpoints` checkpoints as well as the KV. The 8192 MiB default
+  therefore holds only 3–5 contexts. In a real code-review session every one of
+  17 requests over 20K tokens triggered an eviction and reprefilled from
+  scratch — a median 78809-token prompt and a **median 116-second wait**, for
+  2678 seconds of prefill that should mostly have been cache hits. Throughput
+  metrics look perfectly healthy while this happens, because each individual
+  prefill runs at full speed. Eviction is FIFO, not LRU, so a hot entry is no
+  safer than a cold one. Watch the counter, not the throughput:
+
+  ```sh
+  docker logs qwen40 2>&1 | grep -c "making room for prompt cache entry"
+  ```
+
+  Zero over a working session means the cache is sized correctly. Beware
+  synthetic reuse tests: a single monotonically growing prompt shows ~98% reuse
+  even at the broken default, because it never competes for a slot.
 
 ## Verifying a deployment
 
