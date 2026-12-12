@@ -38,6 +38,8 @@ carries the full reasoning inline; the short version:
    held only 3–5 contexts of this size and evicted on *every* large request —
    see the gotcha below, which was by far the largest single win in the file.
 
+### Benchmark
+
 Measured against a proportional split at ~122K populated tokens of real C++:
 
 | | prefill | decode |
@@ -48,6 +50,39 @@ Measured against a proportional split at ~122K populated tokens of real C++:
 With MTP on, decode at 227K reaches 32.81 tok/s — i.e. it degrades only
 slightly from its short-context value, because speculation absorbs most of the
 per-token attention cost.
+
+### In production
+
+Benchmarks turned out to be the easy part. The figures below are from a real
+agentic code-review session against a Rust codebase, 184 requests over two
+hours, taken from the server's own `/metrics` and logs — before and after the
+prompt cache was sized correctly (item 4 above, and the gotcha below).
+
+| | `--cache-ram` 8192 (default) | `--cache-ram` 32768 |
+|---|---|---|
+| Requests needing a full reprefill | **17 of 17** | **8 of 184** |
+| Median new tokens per request | 78 809 | **1 896** |
+| Median wait for a cache-served request | — | **3.0 s** |
+| Median wait when a reprefill is needed | **116 s** | 53.9 s |
+| Prompt-token reuse | ~0% on large requests | **92.9%** |
+| Share of wall time spent in prefill | ~80% | **~26%** |
+| Cache evictions | one per large request | 9 in two hours |
+
+Decode held 25.4–67.1 tok/s (median 49.2) across the session, the low end
+corresponding to requests at ~258K context. Prefill on genuinely new tokens ran
+at a median 573–851 tok/s.
+
+Speculation is also visible at runtime, which is the cleanest confirmation it is
+earning its place:
+
+```
+llamacpp:tokens_predicted_total  98718
+llamacpp:n_decode_total          45924     ->  2.15 tokens per decode step
+```
+
+With `--spec-draft-n-max 2` a step yields 1 + accepted, so 2.15 means roughly
+58% of drafts are accepted on real source — close to the 68% measured on C++
+fixtures.
 
 ## Gotchas worth knowing before you copy these
 
@@ -67,31 +102,77 @@ per-token attention cost.
 - **Reasoning budget is load-bearing.** Without it these models can spend the
   whole token allowance inside the reasoning block and return empty content.
   Clients must also allow enough tokens for reasoning *plus* the answer.
-- **The default prompt cache is far too small for agentic use, and fails
-  silently.** At a 262144 context each stored prompt state measured
-  1419–2469 MiB, because the state includes the speculation draft state and up
-  to `--ctx-checkpoints` checkpoints as well as the KV. The 8192 MiB default
-  therefore holds only 3–5 contexts. In a real code-review session every one of
-  17 requests over 20K tokens triggered an eviction and reprefilled from
-  scratch — a median 78809-token prompt and a **median 116-second wait**, for
-  2678 seconds of prefill that should mostly have been cache hits. Throughput
-  metrics look perfectly healthy while this happens, because each individual
-  prefill runs at full speed. Eviction is FIFO, not LRU, so a hot entry is no
-  safer than a cold one. Watch the counter, not the throughput:
+- **The default prompt cache is far too small for agentic use, and it fails
+  silently.** This was the single largest practical win in these files, worth
+  far more than any placement tuning. At a 262144 context each stored prompt
+  state measured 1419–2469 MiB, because the saved state bundles the speculation
+  draft state and up to `--ctx-checkpoints` checkpoints alongside the KV. The
+  8192 MiB default therefore holds only 3–5 contexts, and an agent session
+  cycles through more than that — so every large request evicted the entry it
+  was about to need. Seventeen of seventeen large requests reprefilled from
+  scratch: a median 78809-token prompt and a **median 116-second wait**.
+
+  **Nothing in the throughput figures shows this.** Decode and prefill rates
+  both sat squarely on their benchmark values the whole time, because each
+  individual prefill runs at full speed — there are just far too many of them.
+  Eviction is also FIFO, not LRU, so a frequently used entry is no safer than a
+  stale one, and the only dependable remedy is enough room that nothing needs
+  evicting.
+
+  Watch reuse, not throughput:
 
   ```sh
+  curl -s localhost:8089/metrics | grep prompt_tokens
   docker logs qwen40 2>&1 | grep -c "making room for prompt cache entry"
   ```
 
-  Zero over a working session means the cache is sized correctly. Beware
-  synthetic reuse tests: a single monotonically growing prompt shows ~98% reuse
-  even at the broken default, because it never competes for a slot.
+  `prompt_tokens_cached_total` should dominate `prompt_tokens_total` — 92.9%
+  reuse in the session above. A near-zero eviction count means the cache is
+  sized correctly.
+
+  Beware synthetic reuse tests. A single monotonically growing prompt reports
+  ~98% reuse even at the broken default, because the scheduler discards the
+  shorter previous entry as a prefix of the new one, so it occupies one slot
+  forever and can never evict anything. Only competing, unrelated contexts
+  exercise the limit.
+
+- **Cache entries scale with context depth, so a cache that is right at 80K is
+  wrong at 260K.** Two hours into the session above the working contexts had
+  grown from ~84K to ~258K tokens, tripling each entry, and 32 GiB no longer
+  held enough of them — evictions resumed and 8 requests reprefilled. If you
+  work at the top of the window, either raise `--cache-ram` further or lower
+  `--ctx-checkpoints` (32 by default) to shrink every entry at no RAM cost. Size
+  the cache for the depth you actually reach, not the depth you start at.
+
+- **Watch `n_tokens_max` against `--ctx-size`.** The same session reached 258071
+  of 262144 tokens, 98.4% of the window, with no warning other than that gauge.
+  Crossing it starts discarding earlier context. On this hardware 262144 is the
+  ceiling with speculation on; 393216 loads only with it off, which costs the
+  2.15× decode gain above.
+
+  ```sh
+  curl -s localhost:8089/metrics | grep n_tokens_max
+  ```
 
 ## Verifying a deployment
 
 ```sh
 docker compose -f qwen40.yaml up -d
 curl -fsS http://localhost:8089/health
+```
+
+Then check the three things that actually go wrong in use, none of which show
+up in throughput:
+
+```sh
+# 1. prompt reuse - cached should dominate processed
+curl -s localhost:8089/metrics | grep prompt_tokens
+
+# 2. cache evictions - near zero over a working session
+docker logs qwen40 2>&1 | grep -c "making room for prompt cache entry"
+
+# 3. headroom against the context ceiling
+curl -s localhost:8089/metrics | grep n_tokens_max
 ```
 
 To confirm the placement actually took effect, uncomment the `-lv 5` lines in
